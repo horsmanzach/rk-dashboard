@@ -103,7 +103,7 @@ function enqueue_dashboard_chart_script() {
         'dashboard-chart',
         get_stylesheet_directory_uri() . '/js/dashboard-charts.js',
         array( 'apexcharts', 'ad-dashboard-script' ),
-        '1.5.2',
+        '1.6.0',
         true
     );
 
@@ -152,20 +152,68 @@ add_action( 'wp_enqueue_scripts', 'enqueue_navbar_script' );
 
 
 // =============================================================================
-// SERVER-SIDE CACHE — Write Endpoint (called by n8n nightly workflow)
+// SAVED DATA — settings for every source
 // =============================================================================
 
-function rk_cache_allowed_keys() {
+define( 'RK_ALERT_EMAIL', 'zach@magnawebservices.com' );
+define( 'RK_RERUN_WEBHOOK', 'https://automation.magnawebservices.com/webhook/rerun-dashboard-data' );
+define( 'RK_STALE_AFTER', 25 * HOUR_IN_SECONDS );  // the nightly refresh was missed
+define( 'RK_KEEP_FOR', 30 * DAY_IN_SECONDS );      // how long the last good data is kept
+
+// 'rerun' is the value sent to n8n. The four stations are always refreshed together.
+function rk_data_sources() {
     return array(
-        'rk_cache_google_ads',
-        'rk_cache_meta_ads',
-        'rk_cache_wtla',
-        'rk_cache_wkrl',
-        'rk_cache_wktw',
-        'rk_cache_wzun',
-        'rk_cache_new_patients',
+        'rk_cache_google_ads'       => array( 'label' => 'Google Ads',        'rerun' => 'google' ),
+        'rk_cache_meta_ads'         => array( 'label' => 'Meta Ads',          'rerun' => 'meta' ),
+        'rk_cache_wtla'             => array( 'label' => 'WTLA',              'rerun' => 'stations' ),
+        'rk_cache_wkrl'             => array( 'label' => 'WKRL',              'rerun' => 'stations' ),
+        'rk_cache_wktw'             => array( 'label' => 'WTKW',              'rerun' => 'stations' ),
+        'rk_cache_wzun'             => array( 'label' => 'WZUN',              'rerun' => 'stations' ),
+        'rk_cache_new_patients'     => array( 'label' => 'New Patient Leads', 'rerun' => 'leads' ),
+        'rk_cache_website_sessions' => array( 'label' => 'Website Sessions',  'rerun' => 'sessions' ),
     );
 }
+
+function rk_cache_allowed_keys() {
+    return array_keys( rk_data_sources() );
+}
+
+// Small record per source: when it was saved, how much, and the last problem.
+function rk_source_status( $key ) {
+    $status = get_option( 'rk_status_' . $key, array() );
+    return array_merge( array( 'saved_at' => 0, 'rows' => 0, 'last_date' => '', 'error' => '', 'rerun_at' => 0, 'alerted_at' => 0 ), is_array( $status ) ? $status : array() );
+}
+
+function rk_update_source_status( $key, $changes ) {
+    update_option( 'rk_status_' . $key, array_merge( rk_source_status( $key ), $changes ), false );
+}
+
+// Every dated row in a payload, whichever source it came from.
+function rk_payload_dates( $payload ) {
+    $groups = array();
+    if ( isset( $payload['chartData']['campaigns'] ) ) {
+        $groups = array_column( (array) $payload['chartData']['campaigns'], 'dailyBreakdown' );
+    } elseif ( isset( $payload['orders'] ) ) {
+        $groups = array_column( (array) $payload['orders'], 'dailyBreakdown' );
+    } elseif ( isset( $payload['patients'] ) ) {
+        $groups = array( $payload['patients'] );
+    } elseif ( isset( $payload['sites'] ) ) {
+        $groups = array_column( (array) $payload['sites'], 'daily' );
+    }
+    $dates = array();
+    foreach ( $groups as $rows ) {
+        foreach ( (array) $rows as $row ) {
+            $time = isset( $row['date'] ) ? strtotime( $row['date'] ) : false;
+            if ( $time ) $dates[] = gmdate( 'Y-m-d', $time );
+        }
+    }
+    return $dates;
+}
+
+
+// =============================================================================
+// SAVED DATA — Write Endpoint (called by n8n)
+// =============================================================================
 
 add_action( 'wp_ajax_nopriv_rk_set_dashboard_cache', 'rk_set_dashboard_cache' );
 add_action( 'wp_ajax_rk_set_dashboard_cache',        'rk_set_dashboard_cache' );
@@ -183,27 +231,40 @@ function rk_set_dashboard_cache() {
         return;
     }
 
-    $payload_raw = isset( $_POST['payload'] ) ? wp_unslash( $_POST['payload'] ) : '';
-    $payload     = json_decode( $payload_raw, true );
-    if ( json_last_error() !== JSON_ERROR_NONE || empty( $payload ) ) {
-        wp_send_json_error( array( 'message' => 'Invalid or empty payload JSON: ' . json_last_error_msg() ) );
+    $payload = json_decode( isset( $_POST['payload'] ) ? wp_unslash( $_POST['payload'] ) : '', true );
+    $dates   = is_array( $payload ) ? rk_payload_dates( $payload ) : array();
+    $rows    = count( $dates );
+    $before  = get_transient( $cache_key ) !== false ? rk_source_status( $cache_key )['rows'] : 0;
+
+    // Refuse bad data, so the last good data stays in place.
+    $problem = '';
+    if ( ! $rows ) {
+        $problem = 'n8n sent no usable data.';
+    } elseif ( $rows < $before / 2 ) {
+        $problem = 'n8n sent only ' . $rows . ' rows; the saved data has ' . $before . '.';
+    }
+    if ( $problem ) {
+        rk_update_source_status( $cache_key, array( 'error' => $problem, 'rerun_at' => 0 ) );
+        wp_send_json_error( array( 'message' => 'Not saved: ' . $cache_key . '. ' . $problem ) );
         return;
     }
 
-    $expiry = 25 * HOUR_IN_SECONDS;
-    $stored = set_transient( $cache_key, $payload, $expiry );
-    set_transient( $cache_key . '_cached_at', current_time( 'mysql' ), $expiry );
-
-    if ( $stored ) {
-        wp_send_json_success( array( 'message' => 'Cache set: ' . $cache_key, 'cached_at' => current_time( 'mysql' ) ) );
-    } else {
+    // set_transient() also returns false when nothing changed, so check what is stored.
+    set_transient( $cache_key, $payload, RK_KEEP_FOR );
+    if ( get_transient( $cache_key ) === false ) {
+        rk_update_source_status( $cache_key, array( 'error' => 'WordPress could not save the data.', 'rerun_at' => 0 ) );
         wp_send_json_error( array( 'message' => 'set_transient failed for: ' . $cache_key ) );
+        return;
     }
+
+    set_transient( $cache_key . '_cached_at', current_time( 'mysql' ), RK_KEEP_FOR );
+    rk_update_source_status( $cache_key, array( 'saved_at' => time(), 'rows' => $rows, 'last_date' => max( $dates ), 'error' => '', 'rerun_at' => 0, 'alerted_at' => 0 ) );
+    wp_send_json_success( array( 'message' => 'Cache set: ' . $cache_key, 'rows' => $rows, 'cached_at' => current_time( 'mysql' ) ) );
 }
 
 
 // =============================================================================
-// SERVER-SIDE CACHE — Status Endpoint
+// SAVED DATA — Status Endpoint (used by the dashboard)
 // =============================================================================
 
 add_action( 'wp_ajax_rk_get_cache_status',        'rk_get_cache_status' );
@@ -222,6 +283,165 @@ function rk_get_cache_status() {
     wp_send_json_success( $status );
 }
 
+
+// =============================================================================
+// AJAX ENDPOINT — Website sessions (logged-in users only)
+// =============================================================================
+
+add_action( 'wp_ajax_fetch_website_sessions', 'rk_fetch_website_sessions' );
+
+function rk_fetch_website_sessions() {
+    check_ajax_referer( 'dashboard_nonce', 'nonce' );
+    $cached = get_transient( 'rk_cache_website_sessions' );
+    if ( $cached === false ) {
+        wp_send_json_error( array( 'message' => 'No website sessions saved yet' ) );
+        return;
+    }
+    wp_send_json_success( $cached );
+}
+
+
+// =============================================================================
+// FAILED DATA — hourly check, one email a day while something is out of date
+// =============================================================================
+
+add_action( 'init', 'rk_schedule_data_check' );
+add_action( 'rk_check_data', 'rk_check_data' );
+
+function rk_schedule_data_check() {
+    if ( ! wp_next_scheduled( 'rk_check_data' ) ) {
+        wp_schedule_event( time() + HOUR_IN_SECONDS, 'hourly', 'rk_check_data' );
+    }
+}
+
+function rk_check_data() {
+    $lines = array();
+    $keys  = array();
+    foreach ( rk_data_sources() as $key => $source ) {
+        $s = rk_source_status( $key );
+        if ( ! $s['saved_at'] || time() - $s['saved_at'] < RK_STALE_AFTER ) continue;  // not set up yet, or up to date
+        if ( time() - $s['alerted_at'] < DAY_IN_SECONDS ) continue;                    // already emailed today
+        $lines[] = $source['label'] . "\n  Last good data: " . wp_date( 'M j, Y g:i a', $s['saved_at'] )
+                 . "\n  Reason: " . ( $s['error'] ? $s['error'] : 'No new data arrived. Look at the Executions list in n8n.' );
+        $keys[]  = $key;
+    }
+    if ( ! $lines ) return;
+
+    $sent = wp_mail(
+        RK_ALERT_EMAIL,
+        'RK Dashboard: data not updated (' . count( $lines ) . ')',
+        "These sources missed their nightly update. The dashboard is still showing the last good data.\n\n"
+        . implode( "\n\n", $lines ) . "\n\nRe-run them here:\n" . admin_url( 'tools.php?page=rk-data-status' )
+    );
+    if ( $sent ) {
+        foreach ( $keys as $key ) rk_update_source_status( $key, array( 'alerted_at' => time() ) );
+    }
+}
+
+
+// =============================================================================
+// DATA STATUS PAGE — Tools > Dashboard Data (administrators only)
+// =============================================================================
+
+add_action( 'admin_menu', 'rk_add_data_status_page' );
+add_action( 'admin_post_rk_rerun_source', 'rk_rerun_source' );
+add_action( 'admin_post_rk_test_alert', 'rk_test_alert' );
+
+function rk_add_data_status_page() {
+    add_management_page( 'Dashboard Data', 'Dashboard Data', 'manage_options', 'rk-data-status', 'rk_render_data_status_page' );
+}
+
+function rk_data_status_redirect( $notice ) {
+    wp_safe_redirect( add_query_arg( array( 'page' => 'rk-data-status', 'rk_notice' => $notice ), admin_url( 'tools.php' ) ) );
+    exit;
+}
+
+function rk_rerun_source() {
+    if ( ! current_user_can( 'manage_options' ) ) wp_die( 'Not allowed.' );
+    check_admin_referer( 'rk_rerun_source' );
+
+    $rerun = isset( $_POST['source'] ) ? sanitize_key( $_POST['source'] ) : '';
+    $keys  = array_keys( wp_list_filter( rk_data_sources(), array( 'rerun' => $rerun ) ) );
+    if ( ! $keys ) rk_data_status_redirect( 'unknown' );
+    if ( ! defined( 'RK_N8N_KEY' ) ) rk_data_status_redirect( 'nokey' );
+
+    // Mark as running first: a quick source can finish before n8n's reply gets back here.
+    foreach ( $keys as $key ) rk_update_source_status( $key, array( 'rerun_at' => time(), 'error' => '' ) );
+
+    $response = wp_remote_post( RK_RERUN_WEBHOOK, array(
+        'timeout' => 20,
+        'headers' => array( 'Content-Type' => 'application/json', 'X-RK-Key' => RK_N8N_KEY ),
+        'body'    => wp_json_encode( array( 'source' => $rerun ) ),
+    ) );
+    if ( is_wp_error( $response ) || wp_remote_retrieve_response_code( $response ) !== 200 ) {
+        $why = is_wp_error( $response ) ? $response->get_error_message() : 'HTTP ' . wp_remote_retrieve_response_code( $response );
+        foreach ( $keys as $key ) rk_update_source_status( $key, array( 'rerun_at' => 0, 'error' => 'Could not start n8n: ' . $why ) );
+        rk_data_status_redirect( 'failed' );
+    }
+    rk_data_status_redirect( 'started' );
+}
+
+function rk_test_alert() {
+    if ( ! current_user_can( 'manage_options' ) ) wp_die( 'Not allowed.' );
+    check_admin_referer( 'rk_test_alert' );
+    $sent = wp_mail( RK_ALERT_EMAIL, 'RK Dashboard: test alert', 'This is a test. Failed-data emails will come from this address.' );
+    rk_data_status_redirect( $sent ? 'mailed' : 'mailfailed' );
+}
+
+function rk_render_data_status_page() {
+    $notices = array(
+        'started'    => array( 'success', 'Re-run started. This page updates by itself.' ),
+        'failed'     => array( 'error', 'n8n could not be started. See the reason in the table.' ),
+        'nokey'      => array( 'error', 'RK_N8N_KEY is missing from wp-config.php.' ),
+        'unknown'    => array( 'error', 'Unknown source.' ),
+        'mailed'     => array( 'success', 'WordPress sent a test email to ' . RK_ALERT_EMAIL . '. Check that it arrived, including the spam folder.' ),
+        'mailfailed' => array( 'error', 'WordPress could not send the test email.' ),
+    );
+    $notice  = isset( $_GET['rk_notice'] ) ? sanitize_key( $_GET['rk_notice'] ) : '';
+    $running = false;
+
+    echo '<div class="wrap"><h1>Dashboard Data</h1>';
+    if ( isset( $notices[ $notice ] ) ) {
+        echo '<div class="notice notice-' . esc_attr( $notices[ $notice ][0] ) . '"><p>' . esc_html( $notices[ $notice ][1] ) . '</p></div>';
+    }
+    echo '<p>Data refreshes every night. If a refresh fails, the dashboard keeps showing the last good data for up to 30 days.</p>';
+    echo '<table class="widefat striped" style="max-width:1000px"><thead><tr><th>Source</th><th>Status</th><th>Last saved</th><th>Data through</th><th>Rows</th><th></th></tr></thead><tbody>';
+
+    foreach ( rk_data_sources() as $key => $source ) {
+        $s   = rk_source_status( $key );
+        $age = time() - $s['saved_at'];
+        if ( $s['rerun_at'] && time() - $s['rerun_at'] < 15 * MINUTE_IN_SECONDS ) {
+            $running = true;
+            $status  = array( '#8a5a00', 'Running…' );
+        } elseif ( $s['rerun_at'] ) {
+            $status = array( '#b32d2e', 'Re-run did not finish. Look at the Executions list in n8n.' );
+        } elseif ( $s['error'] ) {
+            $status = array( '#b32d2e', $s['error'] );
+        } elseif ( ! $s['saved_at'] ) {
+            $status = array( '#646970', 'Nothing saved yet' );
+        } elseif ( $age > RK_STALE_AFTER ) {
+            $status = array( '#b32d2e', 'Missed its nightly update' );
+        } else {
+            $status = array( '#1b6b34', 'Up to date' );
+        }
+        echo '<tr><td><strong>' . esc_html( $source['label'] ) . '</strong></td>'
+           . '<td style="color:' . esc_attr( $status[0] ) . '">' . esc_html( $status[1] ) . '</td>'
+           . '<td>' . ( $s['saved_at'] ? esc_html( wp_date( 'M j, Y g:i a', $s['saved_at'] ) ) : '–' ) . '</td>'
+           . '<td>' . ( $s['last_date'] ? esc_html( gmdate( 'M j, Y', strtotime( $s['last_date'] ) ) ) : '–' ) . '</td>'
+           . '<td>' . ( $s['rows'] ? esc_html( number_format_i18n( $s['rows'] ) ) : '–' ) . '</td><td>'
+           . '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">'
+           . '<input type="hidden" name="action" value="rk_rerun_source"><input type="hidden" name="source" value="' . esc_attr( $source['rerun'] ) . '">';
+        wp_nonce_field( 'rk_rerun_source' );
+        echo '<button class="button">' . ( $source['rerun'] === 'stations' ? 'Re-run all stations' : 'Re-run' ) . '</button></form></td></tr>';
+    }
+
+    echo '</tbody></table><form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="margin-top:16px"><input type="hidden" name="action" value="rk_test_alert">';
+    wp_nonce_field( 'rk_test_alert' );
+    echo '<button class="button">Send a test email</button></form></div>';
+    if ( $running ) {
+        echo '<script>setTimeout(function(){ location.href = ' . wp_json_encode( admin_url( 'tools.php?page=rk-data-status' ) ) . '; }, 10000);</script>';
+    }
+}
 
 // =============================================================================
 // AJAX ENDPOINTS — Station data
