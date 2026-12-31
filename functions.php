@@ -64,7 +64,7 @@ function enqueue_ad_dashboard_assets() {
         'ad-dashboard-script',
         get_stylesheet_directory_uri() . '/js/dashboard-script.js',
         array('gsap'),
-        '1.2.8',
+        '1.3.1',
         true
     );
 
@@ -103,7 +103,7 @@ function enqueue_dashboard_chart_script() {
         'dashboard-chart',
         get_stylesheet_directory_uri() . '/js/dashboard-charts.js',
         array( 'apexcharts', 'ad-dashboard-script' ),
-        '1.6.0',
+        '1.7.1',
         true
     );
 
