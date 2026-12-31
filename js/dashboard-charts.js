@@ -1,7 +1,10 @@
 /**
  * Dashboard Charts - Marketing Performance Overview
  *
- * One chart with three views: Daily, Weekly and Monthly.
+ * One chart with three views (Daily, Weekly, Monthly) and three measures
+ * (Ad spend, Impressions, Clicks).
+ * - The measure only changes the Google and Meta lines. Radio, website sessions
+ *   and leads stay the same.
  * - All sources are stored as daily values and grouped in the browser.
  * - Only the dates being viewed are given to ApexCharts.
  * - History starts on the 1st of the month, 24 months back, and ends yesterday
@@ -32,6 +35,8 @@ const RADIO_COLOR   = '#ff6b6b'; // Red - TV/Radio total
 const RADIO_MUTED   = '#cf6f6f'; // Muted red - radio stations
 const TV_MUTED      = '#8661c5'; // Purple - TV stations
 const PATIENT_COLOR = '#c9a84c'; // Muted gold - leads
+const WEB_COLOR     = '#0b7f8c'; // Teal - website sessions total
+const WEB_MUTED     = '#6cbabb'; // Muted teal - individual websites
 
 const HISTORY_MONTHS = 24;
 
@@ -43,6 +48,13 @@ const CHART_VIEWS = {
     monthly: { label: 'Monthly', unit: 'month', spans: [6, 12, 24],         defaultLevel: 1, small: 1, smallLabel: '1 Month', big: 3,  bigLabel: '3 Months' }
 };
 
+// What the Google and Meta lines show. Only numbers that can be added up belong here.
+const CHART_MEASURES = {
+    spend:       { label: 'Ad Spend',    title: 'Ad Spend ($)', axisLabel: v => '$' + Math.round(v).toLocaleString('en-US') },
+    impressions: { label: 'Impressions', title: 'Impressions',  axisLabel: v => Math.round(v).toLocaleString('en-US') },
+    clicks:      { label: 'Clicks',      title: 'Clicks',       axisLabel: v => Math.round(v).toLocaleString('en-US') }
+};
+
 // Add new stations here. type is 'radio' or 'tv' and sets the line colour.
 const CHART_STATIONS = [
     { id: 'wtla', name: 'WTLA', type: 'radio' },
@@ -51,11 +63,13 @@ const CHART_STATIONS = [
     { id: 'wzun', name: 'WZUN', type: 'radio' }
 ];
 
-// The three vertical axes. Each one only shows while one of its lines is on.
+// The four vertical axes. Each one only shows while one of its lines is on.
+// The 'paid' axis takes its title and number format from the selected measure.
 const CHART_AXES = {
-    spend: { title: 'Ad Spend ($)',          color: '#4285f4',     opposite: false, label: v => '$' + Math.round(v).toLocaleString('en-US') },
-    ads:   { title: 'TV / Radio Ads Played', color: RADIO_COLOR,   opposite: true,  label: v => Math.round(v).toLocaleString('en-US') },
-    leads: { title: 'New Patient Leads',     color: PATIENT_COLOR, opposite: true,  label: v => Math.round(v).toLocaleString('en-US') }
+    paid:     { color: '#4285f4', opposite: false },
+    ads:      { title: 'TV / Radio Ads Played', color: RADIO_COLOR,   opposite: true, label: v => Math.round(v).toLocaleString('en-US') },
+    sessions: { title: 'Website Sessions',      color: WEB_COLOR,     opposite: true, label: v => Math.round(v).toLocaleString('en-US') },
+    leads:    { title: 'New Patient Leads',     color: PATIENT_COLOR, opposite: true, label: v => Math.round(v).toLocaleString('en-US') }
 };
 
 const CHART_MONTHS   = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
@@ -71,7 +85,7 @@ let overviewBuckets = { daily: [], weekly: [], monthly: [] };
 let overviewMissing = [];                                // sources that did not load
 
 const overviewVisible = {};                              // { seriesKey: true / false }
-const overviewState   = { view: 'daily', level: CHART_VIEWS.daily.defaultLevel, end: 0 };
+const overviewState   = { view: 'daily', measure: 'spend', level: CHART_VIEWS.daily.defaultLevel, end: 0 };
 
 // ============================================================
 // 2. START-UP AND CACHE STATUS LABEL
@@ -94,39 +108,33 @@ function initChart() {
     setTimeout(() => fetchWelcomeChartData(), 100);
 }
 
-function fetchAndRenderCacheStatus() {
-    postDashboardAction('rk_get_cache_status')
-        .then(result => {
-            if (!result.success) return;
+function renderCacheStatus(cacheStatus) {
+    const timestamps = Object.values(cacheStatus || {}).map(s => s.cached_at).filter(Boolean);
+    if (timestamps.length === 0) return;
 
-            const timestamps = Object.values(result.data).map(s => s.cached_at).filter(Boolean);
-            if (timestamps.length === 0) return;
+    // Format: "2026-07-14 02:03:41"
+    const mostRecent = new Date(Math.max(...timestamps.map(t => new Date(t.replace(' ', 'T')))));
+    const diffMins   = Math.floor((new Date() - mostRecent) / 60000);
+    const diffHours  = Math.floor(diffMins / 60);
+    const diffDays   = Math.floor(diffHours / 24);
 
-            // Format: "2026-07-14 02:03:41"
-            const mostRecent = new Date(Math.max(...timestamps.map(t => new Date(t.replace(' ', 'T')))));
-            const diffMins   = Math.floor((new Date() - mostRecent) / 60000);
-            const diffHours  = Math.floor(diffMins / 60);
-            const diffDays   = Math.floor(diffHours / 24);
+    let label;
+    if (diffMins < 2)        label = 'Data refreshed just now';
+    else if (diffMins < 60)  label = `Data refreshed ${diffMins} minutes ago`;
+    else if (diffHours < 24) label = `Data refreshed ${diffHours} hour${diffHours !== 1 ? 's' : ''} ago`;
+    else                     label = `Data refreshed ${diffDays} day${diffDays !== 1 ? 's' : ''} ago`;
 
-            let label;
-            if (diffMins < 2)        label = 'Data refreshed just now';
-            else if (diffMins < 60)  label = `Data refreshed ${diffMins} minutes ago`;
-            else if (diffHours < 24) label = `Data refreshed ${diffHours} hour${diffHours !== 1 ? 's' : ''} ago`;
-            else                     label = `Data refreshed ${diffDays} day${diffDays !== 1 ? 's' : ''} ago`;
-
-            let el = document.getElementById('cacheStatusLabel');
-            if (!el) {
-                el = document.createElement('div');
-                el.id = 'cacheStatusLabel';
-                el.style.cssText = 'text-align:center; font-size:11px; color:#aaa; margin-top:4px; letter-spacing:0.02em;';
-                const container = document.querySelector('#welcomeUnifiedChart');
-                if (container && container.parentNode) {
-                    container.parentNode.insertBefore(el, container.nextSibling);
-                }
-            }
-            el.textContent = label;
-        })
-        .catch(() => { /* the label just won't appear */ });
+    let el = document.getElementById('cacheStatusLabel');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'cacheStatusLabel';
+        el.style.cssText = 'text-align:center; font-size:11px; color:#aaa; margin-top:4px; letter-spacing:0.02em;';
+        const container = document.querySelector('#welcomeUnifiedChart');
+        if (container && container.parentNode) {
+            container.parentNode.insertBefore(el, container.nextSibling);
+        }
+    }
+    el.textContent = label;
 }
 
 // ============================================================
@@ -172,17 +180,19 @@ async function fetchWelcomeChartData() {
     try {
         showChartLoading();
 
-        const [googleData, metaData, stationData, leadsData] = await Promise.all([
+        const [googleData, metaData, stationData, leadsData, sessionsData, cacheStatus] = await Promise.all([
             fetchChartSource('Google Ads', 'fetch_google_ads_summary'),
             fetchChartSource('Meta Ads', 'fetch_facebook_ads_summary'),
             fetchAllTVRadioData(),
-            fetchChartSource('New Patient Leads', 'fetch_new_patients')
+            fetchChartSource('New Patient Leads', 'fetch_new_patients'),
+            fetchChartSource('Website Sessions', 'fetch_website_sessions'),
+            fetchChartSource('Data status', 'rk_get_cache_status')
         ]);
 
         patientData = leadsData || { patients: [] };
         window.patientData = patientData;
 
-        buildOverviewData(googleData, metaData, stationData, leadsData);
+        buildOverviewData(googleData, metaData, stationData, leadsData, sessionsData, cacheStatus);
 
         if (welcomeChart) {
             welcomeChart.destroy();
@@ -192,7 +202,7 @@ async function fetchWelcomeChartData() {
 
         renderCampaignTogglePanel();
         await renderOverview();
-        fetchAndRenderCacheStatus();
+        renderCacheStatus(cacheStatus);
     } catch (error) {
         console.error('❌ Error building the overview chart:', error);
         welcomeChart = null;
@@ -276,11 +286,12 @@ function buildOverviewBuckets(lastDate) {
 /**
  * Builds overviewSeries. Each entry:
  *   key    unique ID            name   shown in the tooltip
- *   group  total / google / meta / station (which toggle column)
- *   axis   spend / ads / leads  type   line / bar
+ *   group  total / google / meta / station / web (which toggle column)
+ *   axis   paid / ads / sessions / leads    type   line / bar
  *   days   { "YYYY-MM-DD": number }
+ *          Google and Meta have one of these per measure, in paidDays instead.
  */
-function buildOverviewData(googleData, metaData, stationData, leadsData) {
+function buildOverviewData(googleData, metaData, stationData, leadsData, sessionsData, cacheStatus) {
     const lastDate = chartYesterday();
     overviewBuckets = buildOverviewBuckets(lastDate);
     overviewSeries  = [];
@@ -290,43 +301,50 @@ function buildOverviewData(googleData, metaData, stationData, leadsData) {
     const inHistory = date => date >= firstDate && date <= lastDate;
     const addTo     = (days, date, value) => { days[date] = (days[date] || 0) + value; };
 
+    // The day the data was saved is only part of a day, so ads stop at the day before
+    const savedOn = key => {
+        const saved = cacheStatus && cacheStatus[key] && cacheStatus[key].cached_at;
+        return saved ? saved.slice(0, 10) : '9999-12-31';
+    };
+
     // ---- Google and Meta ----
-    const addPlatform = (group, title, prefix, data, activeIds, totalColor, mutedColor) => {
+    const addPlatform = (group, title, prefix, data, savedDate, totalColor, mutedColor) => {
+        const activeIds = new Set(splitCampaigns(data).active.map(c => String(c.id))); // in dashboard-script.js
         const campaigns = (data && data.chartData && data.chartData.campaigns) || [];
         const hasDaily  = campaigns.some(c => c.dailyBreakdown && c.dailyBreakdown.length);
         if (!hasDaily) overviewMissing.push(title);
 
-        const total    = {};
-        const inactive = {};
+        const perMeasure = () => ({ spend: {}, impressions: {}, clicks: {} });
+        const addDay = (target, day) => {
+            Object.keys(CHART_MEASURES).forEach(m => addTo(target[m], day.date, Number(day[m]) || 0));
+        };
+        const total    = perMeasure();
+        const inactive = perMeasure();
         const active   = [];
 
         campaigns.forEach(campaign => {
             const isActive = activeIds.has(String(campaign.id));
-            const own = {};
+            const own = perMeasure();
             (campaign.dailyBreakdown || []).forEach(day => {
-                if (!inHistory(day.date)) return;
-                const spend = Number(day.spend) || 0;
-                addTo(total, day.date, spend);
-                addTo(isActive ? own : inactive, day.date, spend);
+                if (!inHistory(day.date) || day.date >= savedDate) return;
+                addDay(total, day);
+                addDay(isActive ? own : inactive, day);
             });
             if (isActive) active.push({ campaign, own });
         });
 
-        const base = { group, axis: 'spend', type: 'line', color: mutedColor };
-        overviewSeries.push({ ...base, key: `total-${group}`, group: 'total', name: `Total ${title}`, color: totalColor, days: total });
+        const base = { group, platform: group, axis: 'paid', type: 'line', color: mutedColor };
+        overviewSeries.push({ ...base, key: `total-${group}`, group: 'total', name: `Total ${title}`, color: totalColor, paidDays: total });
         active.forEach(({ campaign, own }) => {
-            overviewSeries.push({ ...base, key: `${group}-${campaign.id}`, name: `${prefix}: ${campaign.name}`, label: campaign.name, days: own });
+            overviewSeries.push({ ...base, key: `${group}-${campaign.id}`, name: `${prefix}: ${campaign.name}`, label: campaign.name, paidDays: own });
         });
-        if (Object.values(inactive).some(v => v > 0)) {
-            overviewSeries.push({ ...base, key: `${group}-inactive`, name: `${prefix}: Inactive Campaigns`, label: 'Inactive Campaigns', historical: true, days: inactive });
+        if (Object.keys(inactive.spend).length) {
+            overviewSeries.push({ ...base, key: `${group}-inactive`, name: `${prefix}: Inactive Campaigns`, label: 'Inactive Campaigns', historical: true, paidDays: inactive });
         }
     };
 
-    const googleActive = new Set(((googleData && googleData.campaigns) || []).filter(c => c.status === 'ENABLED').map(c => String(c.id)));
-    const metaActive   = new Set(((metaData && metaData.campaigns) || []).map(c => String(c.id)));
-
-    addPlatform('google', 'Google Ads', 'G', googleData, googleActive, GOOGLE_COLOR, GOOGLE_MUTED);
-    addPlatform('meta',   'Meta Ads',   'M', metaData,   metaActive,   META_COLOR,   META_MUTED);
+    addPlatform('google', 'Google Ads', 'G', googleData, savedOn('rk_cache_google_ads'), GOOGLE_COLOR, GOOGLE_MUTED);
+    addPlatform('meta',   'Meta Ads',   'M', metaData,   savedOn('rk_cache_meta_ads'),   META_COLOR,   META_MUTED);
 
     // ---- TV / Radio stations ----
     const allStations = {};
@@ -353,6 +371,24 @@ function buildOverviewData(googleData, metaData, stationData, leadsData) {
     });
     overviewSeries.push({ key: 'total-ads', group: 'total', axis: 'ads', type: 'line', name: 'Total TV / Radio Ads', color: RADIO_COLOR, days: allStations });
 
+    // ---- Website sessions (GA4) ----
+    const sites       = (sessionsData && sessionsData.sites) || [];
+    const allSessions = {};
+    if (!sites.length) overviewMissing.push('Website Sessions');
+    sites.forEach(site => {
+        const own = {};
+        (site.daily || []).forEach(day => {
+            if (!inHistory(day.date)) return;
+            addTo(own, day.date, day.sessions || 0);
+            addTo(allSessions, day.date, day.sessions || 0);
+        });
+        overviewSeries.push({
+            key: `web-${site.id}`, group: 'web', axis: 'sessions', type: 'line',
+            name: site.label, label: site.label, color: WEB_MUTED, days: own
+        });
+    });
+    overviewSeries.push({ key: 'total-sessions', group: 'total', axis: 'sessions', type: 'line', name: 'Total Website Sessions', color: WEB_COLOR, days: allSessions });
+
     // ---- New patient leads ----
     // Older leads were counted once a week. Those weekly counts are left out of the
     // Daily view, where a whole week would show as one very tall day.
@@ -369,10 +405,10 @@ function buildOverviewData(googleData, metaData, stationData, leadsData) {
 
     // First and last date with data, so lines stop where the data stops
     overviewSeries.forEach(s => {
-        const dates = Object.keys(s.days).concat(Object.keys(s.weeklyDays || {})).sort();
+        const dates = Object.keys(s.paidDays ? s.paidDays.spend : s.days).concat(Object.keys(s.weeklyDays || {})).sort();
         s.firstDate = dates[0] || null;
         s.lastDate  = dates[dates.length - 1] || null;
-        s.values    = {}; // filled per view when first needed
+        s.values    = {}; // filled per view and measure when first needed
         if (overviewVisible[s.key] === undefined) overviewVisible[s.key] = s.group === 'total';
     });
 
@@ -382,7 +418,8 @@ function buildOverviewData(googleData, metaData, stationData, leadsData) {
 
 // Totals for every day, week or month of one series
 function getSeriesValues(series, view) {
-    if (series.values[view]) return series.values[view];
+    const cacheKey = series.paidDays ? `${view}-${overviewState.measure}` : view;
+    if (series.values[cacheKey]) return series.values[cacheKey];
 
     const buckets = overviewBuckets[view];
     const index   = {}; // date -> bucket number
@@ -398,16 +435,16 @@ function getSeriesValues(series, view) {
         sums[i] += days[date];
         found[i] = true;
     });
-    add(series.days);
+    add(series.paidDays ? series.paidDays[overviewState.measure] : series.days);
     if (series.weeklyDays && view !== 'daily') add(series.weeklyDays);
 
     // null = no data (nothing drawn). 0 = nothing happened within the data's dates.
-    series.values[view] = buckets.map((b, i) => {
+    series.values[cacheKey] = buckets.map((b, i) => {
         if (found[i]) return Number(sums[i].toFixed(2));
         if (series.type === 'bar' || !series.firstDate) return null;
         return b.end >= series.firstDate && b.start <= series.lastDate ? 0 : null;
     });
-    return series.values[view];
+    return series.values[cacheKey];
 }
 
 // ============================================================
@@ -442,6 +479,13 @@ function setOverviewView(view) {
     overviewState.view  = view;
     overviewState.level = CHART_VIEWS[view].defaultLevel;
     setOverviewEndDate(endDate); // stay on the same period
+}
+
+// Changes what the Google and Meta lines show. Dates and toggles stay as they are.
+function setOverviewMeasure(measure) {
+    if (measure === overviewState.measure) return;
+    overviewState.measure = measure;
+    renderOverview();
 }
 
 function setOverviewLevel(level) {
@@ -501,6 +545,7 @@ function buildOverviewOptions() {
     const view    = overviewState.view;
     const win     = getOverviewWindow();
     const isTotal = s => s.group === 'total';
+    const measure = CHART_MEASURES[overviewState.measure];
 
     const visible = overviewSeries
         .filter(s => overviewVisible[s.key])
@@ -516,7 +561,9 @@ function buildOverviewOptions() {
     });
 
     const yaxis = visible.map(s => {
-        const axis = CHART_AXES[s.axis];
+        const axis = s.axis === 'paid'
+            ? { ...CHART_AXES.paid, title: measure.title, label: measure.axisLabel }
+            : CHART_AXES[s.axis];
         const info = axisInfo[s.axis];
         const show = info.hasData && !info.shown; // the first line on each axis draws it
         if (show) info.shown = true;
@@ -591,9 +638,17 @@ function getOverviewRangeText(win) {
 }
 
 function formatOverviewValue(series, value) {
-    if (series.axis === 'spend') return '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const word = series.axis === 'ads' ? (value === 1 ? 'ad played' : 'ads played') : (value === 1 ? 'lead' : 'leads');
-    return `${Math.round(value).toLocaleString('en-US')} ${word}`;
+    if (series.axis === 'paid' && overviewState.measure === 'spend') {
+        return '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    const words = {
+        ads:      ['ad played', 'ads played'],
+        sessions: ['session', 'sessions'],
+        leads:    ['lead', 'leads'],
+        paid:     overviewState.measure === 'impressions' ? ['impression', 'impressions']
+            : series.platform === 'meta' ? ['link click', 'link clicks'] : ['click', 'clicks']
+    }[series.axis];
+    return `${Math.round(value).toLocaleString('en-US')} ${value === 1 ? words[0] : words[1]}`;
 }
 
 function buildOverviewTooltip(view, bucket, visible, i) {
@@ -660,7 +715,7 @@ function getChartPanel(id, position) {
     return panel;
 }
 
-// Daily / Weekly / Monthly buttons and the "Jump to" list
+// View by and Measure buttons, and the "Jump to" list
 function renderChartViewPanel() {
     const panel = getChartPanel('chartViewPanel', 'above');
 
@@ -678,6 +733,12 @@ function renderChartViewPanel() {
                         ${Object.keys(CHART_VIEWS).map(v => `<button type="button" class="rk-chart-views__btn" data-view="${v}">${CHART_VIEWS[v].label}</button>`).join('')}
                     </div>
                 </div>
+                <div class="rk-chart-controls__group" role="group" aria-label="Measure">
+                    <span class="rk-chart-controls__label">Measure</span>
+                    <div class="rk-chart-views">
+                        ${Object.keys(CHART_MEASURES).map(m => `<button type="button" class="rk-chart-views__btn" data-measure="${m}">${CHART_MEASURES[m].label}</button>`).join('')}
+                    </div>
+                </div>
                 <label class="rk-chart-controls__group">
                     <span class="rk-chart-controls__label">Jump to</span>
                     <select class="rk-chart-jump" id="chartJumpTo">${months}</select>
@@ -685,8 +746,10 @@ function renderChartViewPanel() {
             </div>`;
 
         panel.addEventListener('click', e => {
-            const btn = e.target.closest('[data-view]');
-            if (btn) setOverviewView(btn.dataset.view);
+            const view    = e.target.closest('[data-view]');
+            const measure = e.target.closest('[data-measure]');
+            if (view) setOverviewView(view.dataset.view);
+            if (measure) setOverviewMeasure(measure.dataset.measure);
         });
         panel.querySelector('#chartJumpTo').addEventListener('change', e => {
             setOverviewEndDate(overviewBuckets.monthly[Number(e.target.value)].end);
@@ -694,8 +757,8 @@ function renderChartViewPanel() {
         panel.dataset.ready = 'true';
     }
 
-    panel.querySelectorAll('[data-view]').forEach(btn => {
-        const on = btn.dataset.view === overviewState.view;
+    panel.querySelectorAll('[data-view], [data-measure]').forEach(btn => {
+        const on = btn.dataset.view === overviewState.view || btn.dataset.measure === overviewState.measure;
         btn.classList.toggle('rk-chart-views__btn--active', on);
         btn.setAttribute('aria-pressed', String(on));
     });
@@ -766,6 +829,13 @@ function renderChartNote() {
         else if (s.firstDate > end) notes.push(`${s.name}: data starts ${chartFullDate(s.firstDate)}.`);
     });
 
+    // The combined sessions line is lower before a website's data starts, so say when it joins
+    const allSites = overviewSeries.find(s => s.key === 'total-sessions');
+    if (allSites && overviewVisible[allSites.key]) {
+        overviewSeries.filter(s => s.group === 'web' && s.firstDate > allSites.firstDate && s.firstDate > start && allSites.firstDate <= end)
+            .forEach(s => notes.push(`Website sessions include ${s.name} from ${chartFullDate(s.firstDate)}.`));
+    }
+
     const panel = getChartPanel('chartNote', 'below');
     panel.className = 'rk-chart-note';
     panel.textContent = notes.join(' ');
@@ -788,6 +858,7 @@ function renderCampaignTogglePanel() {
             ${renderToggleGroup('Google Ads Campaigns', 'google', GOOGLE_COLOR)}
             ${renderToggleGroup('Meta Ads Campaigns', 'meta', META_COLOR)}
             ${renderToggleGroup('TV / Radio Stations', 'station', RADIO_COLOR)}
+            ${renderToggleGroup('Website Sessions', 'web', WEB_COLOR)}
         </div>`;
 
     if (!panel.dataset.ready) {
@@ -810,7 +881,7 @@ function renderCampaignTogglePanel() {
 }
 
 function renderToggleGroup(title, group, dotColor) {
-    const order = ['total-google', 'total-meta', 'total-ads', 'total-leads'];
+    const order = ['total-google', 'total-meta', 'total-ads', 'total-sessions', 'total-leads'];
     const items = overviewSeries.filter(s => s.group === group);
     if (group === 'total') items.sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
     if (items.length === 0) return '';
