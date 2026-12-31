@@ -1,6 +1,8 @@
 // ============================================================
 // LEADS & SPEND PANEL
 // Calendar heatmap for new patient leads + date range spend
+// Spend comes from the saved daily data that dashboard-charts.js has already
+// loaded, so nothing is requested when a range is picked.
 // ============================================================
 
 // ── State ────────────────────────────────────────────────────
@@ -9,8 +11,6 @@ let leadsCalMonth       = null;
 let leadsRangeStart     = null; // 'YYYY-MM-DD'
 let leadsRangeEnd       = null; // 'YYYY-MM-DD'
 let leadsPatientIndex   = {};   // { 'YYYY-MM-DD': count }
-let leadsSpendData      = [];   // [{ date, googleSpend, metaSpend }]
-let leadsSpendLoaded    = false;
 
 // ── Constants ────────────────────────────────────────────────
 const LEADS_MONTH_NAMES = [
@@ -49,8 +49,6 @@ function showLeadsPanel() {
     // Reset state
     leadsRangeStart  = null;
     leadsRangeEnd    = null;
-    leadsSpendData   = [];
-    leadsSpendLoaded = false;
 
     hideLeadsMetricsCard();
     updateLeadsHint('Click a day to set the start of your date range');
@@ -164,7 +162,7 @@ function renderLeadsCalendar(year, month) {
         let classes = `leads-cal-day ${tier}`;
         if (isStart)   classes += ' leads-cal-start';
         if (isEnd)     classes += ' leads-cal-end';
-        if (isInRange) classes += ' leads-cal-in-range';
+        if (isInRange) classes += ' leads-cal-between'; // draws the line through the day
 
         // Inner content
         let inner = `<span class="leads-cal-day-num">${day}</span>`;
@@ -173,6 +171,8 @@ function renderLeadsCalendar(year, month) {
             inner += `<span class="leads-cal-range-label">Start</span>`;
         } else if (isEnd) {
             inner += `<span class="leads-cal-range-label">End</span>`;
+        } else if (isInRange && count === 0) {
+            inner += `<span class="leads-cal-day-count">&nbsp;</span>`; // keeps every day lined up with the line
         } else if (count > 0) {
             inner += `<span class="leads-cal-day-count">${count} lead${count !== 1 ? 's' : ''}</span>`;
         }
@@ -212,8 +212,9 @@ function getLeadsTier(count) {
 // ============================================================
 function selectLeadsDay(dateKey) {
 
-    // IDLE → start selected
-    if (!leadsRangeStart) {
+    // No start yet, or a full range is already set → this click starts a new range.
+    // The last results stay up until the new end date is picked, so the page doesn't jump.
+    if (!leadsRangeStart || leadsRangeEnd) {
         leadsRangeStart = dateKey;
         leadsRangeEnd   = null;
         renderLeadsCalendar(leadsCalYear, leadsCalMonth);
@@ -222,8 +223,9 @@ function selectLeadsDay(dateKey) {
     }
 
     // Start already selected — clicking same day deselects
-    if (dateKey === leadsRangeStart && !leadsRangeEnd) {
+    if (dateKey === leadsRangeStart) {
         leadsRangeStart = null;
+        hideLeadsMetricsCard();
         renderLeadsCalendar(leadsCalYear, leadsCalMonth);
         updateLeadsHint('Click a day to set the start of your date range');
         return;
@@ -243,8 +245,8 @@ function selectLeadsDay(dateKey) {
     renderLeadsCalendar(leadsCalYear, leadsCalMonth);
     updateLeadsHint('');
 
-    // Fetch spend for this range
-    fetchLeadsSpend(start, end);
+    renderLeadsMetricsCard(start, end);
+    document.getElementById('leadsMetricsCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 // ============================================================
@@ -270,51 +272,23 @@ function nextLeadsMonth() {
 function clearLeadsRange() {
     leadsRangeStart  = null;
     leadsRangeEnd    = null;
-    leadsSpendData   = [];
-    leadsSpendLoaded = false;
     renderLeadsCalendar(leadsCalYear, leadsCalMonth);
     hideLeadsMetricsCard();
     updateLeadsHint('Click a day to set the start of your date range');
 }
 
 // ============================================================
-// FETCH SPEND DATA
+// SPEND FOR A DATE RANGE
+// Uses the same daily totals as the overview chart, so the two always match.
+// Returns null if that platform's data didn't load.
 // ============================================================
-function fetchLeadsSpend(startDate, endDate) {
-    const loadingEl = document.getElementById('leadsMetricsLoading');
-    const cardEl    = document.getElementById('leadsMetricsCard');
+function getLeadsSpend(seriesKey, startDate, endDate) {
+    const series = (typeof overviewSeries !== 'undefined') && overviewSeries.find(s => s.key === seriesKey);
+    if (!series || !series.lastDate) return null;
 
-    if (loadingEl) loadingEl.style.display = 'flex';
-    if (cardEl)    cardEl.style.display    = 'none';
-
-    jQuery.ajax({
-        url:  dashboardConfig.ajaxUrl,
-        type: 'POST',
-        data: {
-            action:    'fetch_daily_ad_spend',
-            nonce:     dashboardConfig.nonce,
-            startDate: startDate,
-            endDate:   endDate
-        },
-        timeout: 60000,
-        success: function(response) {
-            if (loadingEl) loadingEl.style.display = 'none';
-
-            if (response.success && response.data && response.data.dailySpend) {
-                leadsSpendData   = response.data.dailySpend;
-                leadsSpendLoaded = true;
-                renderLeadsMetricsCard(startDate, endDate);
-            } else {
-                console.warn('Leads spend fetch failed:', response);
-                renderLeadsMetricsCard(startDate, endDate); // render with $0 spend
-            }
-        },
-        error: function(xhr, status) {
-            if (loadingEl) loadingEl.style.display = 'none';
-            console.error('Leads spend AJAX error:', status);
-            renderLeadsMetricsCard(startDate, endDate); // render with $0 spend
-        }
-    });
+    const days  = series.paidDays.spend;
+    const total = Object.keys(days).reduce((sum, date) => (date >= startDate && date <= endDate ? sum + days[date] : sum), 0);
+    return { total, firstDate: series.firstDate, lastDate: series.lastDate };
 }
 
 // ============================================================
@@ -335,18 +309,10 @@ function renderLeadsMetricsCard(startDate, endDate) {
     });
 
     // ── Total spend in range ──────────────────────────────────
-    let totalGoogle = 0;
-    let totalMeta   = 0;
-
-    leadsSpendData.forEach(row => {
-        const d = new Date(row.date + 'T00:00:00');
-        if (d >= start && d <= end) {
-            totalGoogle += row.googleSpend || 0;
-            totalMeta   += row.metaSpend   || 0;
-        }
-    });
-
-    const totalSpend = totalGoogle + totalMeta;
+    const google   = getLeadsSpend('total-google', startDate, endDate);
+    const meta     = getLeadsSpend('total-meta',   startDate, endDate);
+    const hasSpend = !!(google && meta);
+    const totalSpend = hasSpend ? google.total + meta.total : 0;
 
     // ── Day count ─────────────────────────────────────────────
     const dayCount = Math.round((end - start) / (1000 * 60 * 60 * 24)) + 1;
@@ -364,11 +330,22 @@ function renderLeadsMetricsCard(startDate, endDate) {
         maximumFractionDigits: 2
     });
 
-	// ── Cost per lead (spend ÷ leads) ─────────────────────────
-    const costPerLead = totalLeads > 0 ? fmt$(totalSpend / totalLeads) : '—';
-    const cplMath = totalLeads > 0
-        ? `${fmt$(totalSpend)} ÷ ${totalLeads} lead${totalLeads !== 1 ? 's' : ''}`
+    // ── Cost per lead (spend ÷ leads) ─────────────────────────
+    const showSpend   = spend => (spend ? fmt$(spend.total) : 'Not available');
+    const costPerLead = hasSpend && totalLeads > 0 ? fmt$(totalSpend / totalLeads) : '—';
+    const cplMath = !hasSpend ? 'Some ad spend did not load'
+        : totalLeads > 0 ? `${fmt$(totalSpend)} ÷ ${totalLeads} lead${totalLeads !== 1 ? 's' : ''}`
         : 'No leads in range';
+
+    // ── Notes: when part of the range has no data ─────────────
+    const notes     = [];
+    const lastLeads = Object.keys(leadsPatientIndex).sort().pop();
+    [['Google Ads', google], ['Meta Ads', meta]].forEach(([name, spend]) => {
+        if (!spend) return;
+        if (startDate < spend.firstDate) notes.push(`${name} spend starts ${fmtDate(spend.firstDate)}.`);
+        if (endDate > spend.lastDate)    notes.push(`${name} spend is up to ${fmtDate(spend.lastDate)}.`);
+    });
+    if (lastLeads && endDate > lastLeads) notes.push(`Leads are entered up to ${fmtDate(lastLeads)}, so cost per lead may look too high.`);
 
     // ── Render ────────────────────────────────────────────────
     cardEl.innerHTML = `
@@ -392,18 +369,18 @@ function renderLeadsMetricsCard(startDate, endDate) {
         		<img src="https://dashboard.richardkimmedicine.com/wp-content/uploads/2025/12/Google-Logo-Edited.png" alt="" class="leads-metric-logo">
        			 Google Ads spend
     				</div>
-    	<div class="leads-metric-value">${fmt$(totalGoogle)}</div>
+    	<div class="leads-metric-value">${showSpend(google)}</div>
 		</div>
 <div class="leads-metric-card">
     <div class="leads-metric-label">
         <img src="https://dashboard.richardkimmedicine.com/wp-content/uploads/2025/12/Facebook-Logo-edited.png" alt="" class="leads-metric-logo">
         Meta Ads spend
     </div>
-    <div class="leads-metric-value">${fmt$(totalMeta)}</div>
+    <div class="leads-metric-value">${showSpend(meta)}</div>
 </div>
             <div class="leads-metric-card leads-metric-total">
                 <div class="leads-metric-label">Combined spend</div>
-                <div class="leads-metric-value">${fmt$(totalSpend)}</div>
+                <div class="leads-metric-value">${hasSpend ? fmt$(totalSpend) : 'Not available'}</div>
             </div>
         </div>
         <div class="leads-efficiency-strip">
@@ -415,6 +392,7 @@ function renderLeadsMetricsCard(startDate, endDate) {
                 <span class="leads-efficiency-math">${cplMath}</span>
             </div>
         </div>
+        ${notes.length ? `<p class="leads-metrics-note">${notes.join(' ')}</p>` : ''}
     `;
 
     cardEl.style.display = 'block';
