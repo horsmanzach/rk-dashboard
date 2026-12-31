@@ -530,6 +530,115 @@ async function loadWZUNData() {
     }
 }
 
+// ============================================================
+// CAMPAIGN GROUPS — active first, then inactive (Google and Meta)
+// ============================================================
+
+const RECENT_DAYS = 14;
+
+/**
+ * Splits a platform's campaigns into active and inactive, and finds the last day
+ * each one had impressions. Also used by dashboard-charts.js.
+ * Active = switched on in the ad platform AND showing ads in the last 14 days of data.
+ * (A Meta campaign can stay switched on after all of its ad sets have finished.)
+ */
+function splitCampaigns(data) {
+    const lastActive = {};
+    let latest = '';
+    ((data && data.chartData && data.chartData.campaigns) || []).forEach(c => {
+        (c.dailyBreakdown || []).forEach(day => {
+            if (day.date > latest) latest = day.date;
+            if (day.impressions > 0 && day.date > (lastActive[c.id] || '')) lastActive[c.id] = day.date;
+        });
+    });
+    const cutoff = latest ? new Date(Date.parse(latest) - RECENT_DAYS * 86400000).toISOString().slice(0, 10) : '';
+
+    const active = [], inactive = [];
+    ((data && data.campaigns) || []).forEach(campaign => {
+        const last    = lastActive[campaign.id] || null;
+        const isOn    = !campaign.status || campaign.status === 'ENABLED' || campaign.status === 'ACTIVE';
+        // No day in the daily history but it has impressions: it ran before the history starts
+        const isEnded = last ? last < cutoff : !!latest && campaign.impressions > 0;
+        (isOn && !isEnded ? active : inactive).push({ ...campaign, lastActive: last });
+    });
+    inactive.sort((a, b) => (b.lastActive || '').localeCompare(a.lastActive || ''));
+    return { active, inactive };
+}
+
+function formatLastActive(date) {
+    if (!date) return 'More than 24 months ago';
+    return new Date(date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+// Fills a campaign grid. metrics(campaign) returns [label, value] pairs. onOpen(campaign, isActive) opens the detail view.
+function renderCampaignGroups(grid, groups, metrics, onOpen) {
+    const buildCard = (campaign, isActive) => {
+        const card = document.createElement('div');
+        card.className = 'campaign-card' + (isActive ? '' : ' inactive');
+        card.onclick = () => onOpen(campaign, isActive);
+
+        const budget = '$' + (campaign.budget || 0).toLocaleString('en-US', { maximumFractionDigits: 0 });
+        card.innerHTML = `
+            <div class="campaign-header"><h4 class="campaign-name"></h4></div>
+            <div class="rk-campaign-info">
+                ${isActive
+                    ? `<b>Daily Budget:</b> <span class="budget-amount">${budget}/day</span>`
+                    : `<b>Last active:</b> ${formatLastActive(campaign.lastActive)}`}
+            </div>
+            <div class="campaign-metrics">
+                ${metrics(campaign).map(([label, value]) => `
+                <div class="campaign-metric">
+                    <span class="campaign-metric-label">${label}</span>
+                    <span class="campaign-metric-value">${value}</span>
+                </div>`).join('')}
+            </div>`;
+        card.querySelector('.campaign-name').textContent = campaign.name;
+        return card;
+    };
+
+    grid.innerHTML = '';
+
+    const activeHeading = document.createElement('h3');
+    activeHeading.className = 'rk-campaign-heading';
+    activeHeading.textContent = `Active (${groups.active.length})`;
+    grid.appendChild(activeHeading);
+    groups.active.forEach(c => grid.appendChild(buildCard(c, true)));
+    if (!groups.active.length) {
+        const none = document.createElement('p');
+        none.className = 'rk-campaign-none';
+        none.textContent = 'No active campaigns right now.';
+        grid.appendChild(none);
+    }
+
+    if (!groups.inactive.length) return;
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'rk-campaign-heading rk-campaign-heading--toggle';
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.textContent = `Inactive (${groups.inactive.length})`;
+
+    const inactiveGrid = document.createElement('div');
+    inactiveGrid.className = 'rk-inactive-grid';
+    inactiveGrid.hidden = true;
+    groups.inactive.forEach(c => inactiveGrid.appendChild(buildCard(c, false)));
+
+    toggle.onclick = () => {
+        inactiveGrid.hidden = !inactiveGrid.hidden;
+        toggle.setAttribute('aria-expanded', String(!inactiveGrid.hidden));
+    };
+    grid.append(toggle, inactiveGrid);
+}
+
+// Marks the button for the range being shown
+function setActiveTimeButton(selector, days) {
+    document.querySelectorAll(selector).forEach(btn => {
+        const isAllTime = btn.textContent.includes('All Time');
+        const isMonth   = btn.textContent.includes('Last Month') || (btn.getAttribute('onclick') || '').includes('(30)');
+        btn.classList.toggle('active', days === -1 ? isAllTime : isMonth);
+    });
+}
+
 function loadGoogleAdsData() {
     console.log('🔵 loadGoogleAdsData called!');
 
@@ -561,67 +670,23 @@ function loadGoogleAdsData() {
                     return;
                 }
 
-                console.log('📋 Processing', data.campaigns.length, 'campaigns');
+                const groups = splitCampaigns(data);
 
-                data.campaigns.forEach(campaign => {
-                    const campaignCard = document.createElement('div');
-                    campaignCard.className = 'campaign-card';
-                    campaignCard.onclick = () => showGoogleCampaignDetail(campaign.id, campaign.name, campaign.ageInDays);
+                const shortNumber = n => n >= 1000000 ? (n / 1000000).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(1) + 'K' : n.toLocaleString('en-US');
 
-                    const spendFormatted = '$' + campaign.spend.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
-                    const budgetFormatted = '$' + campaign.budget.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+                renderCampaignGroups(container, groups, campaign => [
+                    ['Total Spent', '$' + campaign.spend.toLocaleString('en-US', { maximumFractionDigits: 0 })],
+                    ['Impressions', shortNumber(campaign.impressions)],
+                    ['Clicks', campaign.clicks.toLocaleString('en-US')],
+                    ['CTR', campaign.ctr + '%'],
+                    ['Avg CPC', '$' + campaign.avgCpc]
+                ], (campaign, isActive) => showGoogleCampaignDetail(campaign.id, campaign.name, campaign.ageInDays, isActive ? 30 : -1));
 
-                    const impressionsFormatted = campaign.impressions >= 1000000
-                        ? (campaign.impressions / 1000000).toFixed(1) + 'M'
-                        : campaign.impressions >= 1000
-                            ? (campaign.impressions / 1000).toFixed(1) + 'K'
-                            : campaign.impressions.toLocaleString();
+                // Only active campaigns count toward the total daily budget
+                const totalBudget = groups.active.reduce((sum, c) => sum + (c.budget || 0), 0);
+                const totalBudgetFormatted = '$' + totalBudget.toLocaleString('en-US', { maximumFractionDigits: 0 });
 
-                    campaignCard.innerHTML = `
-                        <div class="campaign-header">
-                            <h4 class="campaign-name">${campaign.name}</h4>
-                        </div>
-                        <div style="font-size: 0.85rem; color: #666; margin-bottom: 1rem; font-weight: 500; padding-bottom: 1rem; border-bottom: solid 2px #e0e0e0;">
-                            <b>Daily Budget:</b> <span class="budget-amount">${budgetFormatted}/day</span>
-                        </div>
-                        <div class="campaign-metrics">
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Total Spent</span>
-                                <span class="campaign-metric-value">${spendFormatted}</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Impressions</span>
-                                <span class="campaign-metric-value">${impressionsFormatted}</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Clicks</span>
-                                <span class="campaign-metric-value">${campaign.clicks.toLocaleString()}</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">CTR</span>
-                                <span class="campaign-metric-value">${campaign.ctr}%</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Avg CPC</span>
-                                <span class="campaign-metric-value">$${campaign.avgCpc}</span>
-                            </div>
-                        </div>
-                    `;
-
-                    container.appendChild(campaignCard);
-                });
-
-                let totalBudget = 0;
-                data.campaigns.forEach(campaign => {
-                    totalBudget += campaign.budget;
-                });
-
-                const totalBudgetFormatted = '$' + totalBudget.toLocaleString('en-US', {
-                    minimumFractionDigits: 0,
-                    maximumFractionDigits: 0
-                });
-
-                document.getElementById('googleActiveCampaignsCount').textContent = data.campaigns.length;
+                document.getElementById('googleActiveCampaignsCount').textContent = groups.active.length;
                 document.getElementById('googleTotalBudget').textContent = totalBudgetFormatted + '/day';
 
                 console.log('✅ Created', data.campaigns.length, 'campaign cards');
@@ -663,26 +728,18 @@ function updateVisibleTimeRangeButtons(ageInDays) {
 }
 
 function resetGoogleTimeRangeButtons() {
-    document.querySelectorAll('.time-range-btn').forEach(btn => {
-        btn.classList.remove('active');
-    });
-
-    document.querySelectorAll('.time-range-btn').forEach(btn => {
-        if (btn.textContent.includes('Last Month') || btn.getAttribute('onclick')?.includes('30')) {
-            btn.classList.add('active');
-        }
-    });
+    setActiveTimeButton('.time-range-btn', currentGoogleTimeRange);
 
     if (currentGoogleCampaignAgeInDays !== null) {
         updateVisibleTimeRangeButtons(currentGoogleCampaignAgeInDays);
     }
 }
 
-function showGoogleCampaignDetail(campaignId, campaignName, ageInDays = null) {
+function showGoogleCampaignDetail(campaignId, campaignName, ageInDays = null, days = 30) {
     currentGoogleCampaignId = campaignId;
     currentGoogleCampaignName = campaignName;
     currentGoogleCampaignAgeInDays = ageInDays;
-    currentGoogleTimeRange = 30;
+    currentGoogleTimeRange = days; // 30 = last month, -1 = all time
 
     console.log('📊 Loading Google campaign:', campaignName, campaignId, 'Age:', ageInDays, 'days');
 
@@ -841,68 +898,23 @@ function loadFacebookAdsData() {
                     return;
                 }
 
-                data.campaigns.forEach(campaign => {
-                    const card = document.createElement('div');
-                    card.className = 'campaign-card';
-                    card.onclick = () => showFacebookCampaignDetail(campaign.id, campaign.name);
+                const groups = splitCampaigns(data);
 
-                    const budgetFormatted = '$' + campaign.budget.toLocaleString('en-US', {
-                        minimumFractionDigits: 0,
-                        maximumFractionDigits: 0
-                    });
+                // Meta clicks are link clicks (clicks through to the website)
+                renderCampaignGroups(grid, groups, campaign => [
+                    ['Spend', '$' + campaign.spend.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })],
+                    ['Impressions', campaign.impressions.toLocaleString('en-US')],
+                    ['Link Clicks', campaign.clicks.toLocaleString('en-US')],
+                    ['Link CTR', campaign.ctr + '%'],
+                    ['Reach', campaign.reach.toLocaleString('en-US')],
+                    ['Cost per Link Click', '$' + campaign.cpc]
+                ], (campaign, isActive) => showFacebookCampaignDetail(campaign.id, campaign.name, isActive ? 30 : -1));
 
-                    card.innerHTML = `
-                        <div class="campaign-header">
-                            <h4 class="campaign-name">${campaign.name}</h4>
-                        </div>
-                        
-                        <div style="font-size: 0.95rem; color: #666; margin: 1rem 0; padding-bottom: 1rem; border-bottom: 2px solid #e0e0e0;">
-                            <strong>Daily Budget:</strong> 
-                            <span style="color: #ff6600; font-size: 1.1rem; font-weight: 600;">${budgetFormatted}/day</span>
-                        </div>
-                        
-                        <div class="campaign-metrics">
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Spend</span>
-                                <span class="campaign-metric-value">$${campaign.spend.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Impressions</span>
-                                <span class="campaign-metric-value">${campaign.impressions.toLocaleString('en-US')}</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Clicks</span>
-                                <span class="campaign-metric-value">${campaign.clicks.toLocaleString('en-US')}</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">CTR</span>
-                                <span class="campaign-metric-value">${campaign.ctr}%</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Reach</span>
-                                <span class="campaign-metric-value">${campaign.reach.toLocaleString('en-US')}</span>
-                            </div>
-                            <div class="campaign-metric">
-                                <span class="campaign-metric-label">Avg CPC</span>
-                                <span class="campaign-metric-value">$${campaign.cpc}</span>
-                            </div>
-                        </div>
-                    `;
+                // Only active campaigns count toward the total daily budget
+                const totalBudget = groups.active.reduce((sum, c) => sum + (c.budget || 0), 0);
+                const totalBudgetFormatted = '$' + totalBudget.toLocaleString('en-US', { maximumFractionDigits: 0 });
 
-                    grid.appendChild(card);
-                });
-
-                let totalBudget = 0;
-                data.campaigns.forEach(campaign => {
-                    totalBudget += (campaign.budget || 0);
-                });
-
-                const totalBudgetFormatted = '$' + totalBudget.toLocaleString('en-US', {
-                    minimumFractionDigits: 0,
-                    maximumFractionDigits: 0
-                });
-
-                document.getElementById('facebookActiveCampaignsCount').textContent = data.campaigns.length;
+                document.getElementById('facebookActiveCampaignsCount').textContent = groups.active.length;
                 document.getElementById('facebookTotalBudget').textContent = totalBudgetFormatted + '/day';
 
                 console.log('✅ Created', data.campaigns.length, 'campaign cards');
@@ -921,21 +933,13 @@ let currentFacebookCampaignName = null;
 let currentFacebookTimeRange = 30;
 
 function resetFacebookTimeRangeButtons() {
-    document.querySelectorAll('.facebook-time-btn').forEach(btn => {
-        btn.classList.remove('active');
-    });
-
-    document.querySelectorAll('.facebook-time-btn').forEach(btn => {
-        if (btn.textContent.includes('Last Month') || btn.getAttribute('onclick')?.includes('30')) {
-            btn.classList.add('active');
-        }
-    });
+    setActiveTimeButton('.facebook-time-btn', currentFacebookTimeRange);
 }
 
-function showFacebookCampaignDetail(campaignId, campaignName) {
+function showFacebookCampaignDetail(campaignId, campaignName, days = 30) {
     currentFacebookCampaignId = campaignId;
     currentFacebookCampaignName = campaignName;
-    currentFacebookTimeRange = 30;
+    currentFacebookTimeRange = days; // 30 = last month, -1 = all time
 
     console.log('📊 Loading Facebook campaign:', campaignName, campaignId);
 
@@ -1063,15 +1067,15 @@ function loadFacebookCampaignMetrics(campaignId, days) {
             <div class="stat-value">${impressionsFormatted}</div>
         </div>
         <div class="stat-card">
-            <div class="stat-label">Clicks</div>
+            <div class="stat-label">Link Clicks</div>
             <div class="stat-value">${totalClicks.toLocaleString()}</div>
         </div>
         <div class="stat-card">
-            <div class="stat-label">CTR</div>
+            <div class="stat-label">Link CTR</div>
             <div class="stat-value">${totalCTR}%</div>
         </div>
         <div class="stat-card">
-            <div class="stat-label">Avg CPC</div>
+            <div class="stat-label">Cost per Link Click</div>
             <div class="stat-value">$${totalAvgCPC}</div>
         </div>
     </div>`;
