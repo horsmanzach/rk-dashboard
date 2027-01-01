@@ -8,15 +8,23 @@ let attributionCalMonth         = null; // 0-indexed
 let attributionSelectedDate     = null;
 let attributionCurrentStation   = 'WTLA';
 
-// Lift window state — persists across date changes
-let attributionWindowBefore     = 1;
-let attributionWindowAfter      = 1;
+// View settings — kept when another date is picked
+let attributionWindow           = 1;          // hours compared before and after each airing
+let attributionMetric           = 'sessions';
+let attributionExcludePaid      = true;       // leave out visits that came from clicking an online ad
 
-// Cached data from last successful load — used for client-side lift recalculation
-let attributionLastHourlySessions = [];
-let attributionLastSpots          = [];
-let attributionLastStation        = null;
-let attributionLastDate           = null;
+// The last report loaded: { station, date, spots, rows, exact, hasDetail }
+let attributionReport           = null;
+
+// Column = position in each traffic row from n8n: [minute, paid, sessions, new users, engaged sessions]
+const ATTRIBUTION_METRICS = {
+    sessions: { label: 'Sessions',         column: 2, words: ['session', 'sessions'],
+        about: 'One visit to the website. The same person can have more than one session in a day.' },
+    newUsers: { label: 'New Users',        column: 3, words: ['new user', 'new users'],
+        about: 'People visiting the website for the first time.' },
+    engaged:  { label: 'Engaged Sessions', column: 4, words: ['engaged session', 'engaged sessions'],
+        about: 'Visits where the person showed real interest: they stayed longer than 10 seconds, viewed at least 2 pages, or completed a key action.' }
+};
 
 // ============================================================
 // AIR DATE INDEX
@@ -336,17 +344,18 @@ function loadAttributionData(dateKey) {
             date:    date,
             station: station
         },
-        timeout: 35000,
+        timeout: 60000,
         success: function(response) {
             if (response.success) {
                 // Restore chart card structure (spinner replaced it) then render
                 const chartCard = document.getElementById('attributionChartCard');
                 chartCard.innerHTML = `
+                    <div id="attributionViewControls"></div>
                     <p class="attribution-card-label" id="attributionChartLabel"></p>
                     <div id="attributionChartContainer" style="display:none;">
                         <div id="attributionChart" style="height:220px;"></div>
                         <div class="attribution-legend">
-                            <span class="attribution-legend-sessions"></span> Sessions per hour
+                            <span class="attribution-legend-sessions"></span> <span><span id="attributionLegendLabel">Sessions</span> per hour</span>
                             <span class="attribution-legend-spot"></span> Commercial aired
                         </div>
                     </div>
@@ -365,322 +374,235 @@ function loadAttributionData(dateKey) {
 }
 
 // ============================================================
-// LIFT WINDOW — Convert airTime string to 0-based hour integer
-// e.g. "2:15 PM" → 14,  "12:00 AM" → 0,  "12:30 PM" → 12
+// AIR TIME — minutes from midnight. "2:15 PM" → 855
 // ============================================================
-function airTimeToHour(airTimeStr) {
-    if (!airTimeStr) return null;
-    const match = airTimeStr.match(/(\d+):(\d+)\s*(AM|PM)/i);
+function airTimeToMinutes(airTime) {
+    const match = (airTime || '').match(/(\d+):(\d+)\s*(AM|PM)/i);
     if (!match) return null;
-    let hours    = parseInt(match[1]);
-    const period = match[3].toUpperCase();
-    if (period === 'AM' && hours === 12) hours = 0;
-    if (period === 'PM' && hours !== 12) hours += 12;
-    return hours;
+    const hour = (parseInt(match[1], 10) % 12) + (match[3].toUpperCase() === 'PM' ? 12 : 0);
+    return hour * 60 + parseInt(match[2], 10);
 }
 
 // ============================================================
-// LIFT WINDOW — Sum sessions for a range of hours from the
-// hourlySessions array.  Hours outside [0,23] are skipped
-// (boundary clamping) and null is returned only when the
-// entire window falls out of range.
+// TRAFFIC — adds up the selected metric between two times
+// (minutes from midnight; the end is not included)
 // ============================================================
-function sumSessionsForHours(hourlySessions, startHour, endHour) {
-    const clampedStart = Math.max(0, startHour);
-    const clampedEnd   = Math.min(23, endHour);
-
-    if (clampedStart > clampedEnd) return null; // fully out of range
-
-    // Build a quick lookup: { hour: sessions }
-    const lookup = {};
-    hourlySessions.forEach(h => { lookup[h.hour] = h.sessions; });
-
-    let total = 0;
-    for (let h = clampedStart; h <= clampedEnd; h++) {
-        total += lookup[h] || 0;
-    }
-    return total;
+function sumAttributionTraffic(from, to) {
+    const column = ATTRIBUTION_METRICS[attributionMetric].column;
+    return attributionReport.rows.reduce((sum, row) => {
+        if (row[0] < from || row[0] >= to) return sum;
+        if (attributionExcludePaid && row[1]) return sum;
+        return sum + row[column];
+    }, 0);
 }
 
 // ============================================================
-// LIFT WINDOW — Recalculate lift for all spots using the
-// current window settings and re-render only the table.
-// Called on window dropdown change; uses cached data so no
-// network request is needed.
+// LIFT — traffic after an airing compared with before it
+// Exact dates split at the minute the ad aired. Older dates only have hourly
+// traffic, so they split at the nearest full hour.
 // ============================================================
-function recalculateLift() {
-    if (!attributionLastSpots.length && !attributionLastHourlySessions.length) return;
+function getSpotLift(spot) {
+    const aired = airTimeToMinutes(spot.airTime);
+    if (aired === null) return { before: null, after: null, lift: null, liftPct: null };
 
-    const windowBefore = attributionWindowBefore;
-    const windowAfter  = attributionWindowAfter;
-
-    // Rebuild spots with new sessionsBefore / sessionsAfter / lift / liftPct
-    const recalculated = attributionLastSpots.map(spot => {
-        const spotHour = airTimeToHour(spot.airTime);
-
-        let sessionsBefore = null;
-        let sessionsAfter  = null;
-        let lift           = null;
-        let liftPct        = null;
-
-        if (spotHour !== null) {
-            sessionsBefore = sumSessionsForHours(
-                attributionLastHourlySessions,
-                spotHour - windowBefore,
-                spotHour - 1
-            );
-            sessionsAfter = sumSessionsForHours(
-                attributionLastHourlySessions,
-                spotHour + 1,
-                spotHour + windowAfter
-            );
-
-            if (sessionsBefore !== null && sessionsAfter !== null) {
-                lift    = sessionsAfter - sessionsBefore;
-                liftPct = sessionsBefore > 0
-                    ? parseFloat(((lift / sessionsBefore) * 100).toFixed(1))
-                    : null;
-            }
-        }
-
-        return { ...spot, sessionsBefore, sessionsAfter, lift, liftPct };
-    });
-
-    renderLiftTable(
-        recalculated,
-        attributionLastStation,
-        attributionLastDate,
-        windowBefore,
-        windowAfter
-    );
-}
-
-// ============================================================
-// LIFT WINDOW — Render a single linked selector.
-// One dropdown controls both before and after equally so
-// comparisons are always apples-to-apples.
-// ============================================================
-function renderLiftWindowControls() {
-    const container = document.getElementById('attributionWindowControls');
-    if (!container) return;
-
-    const options = [1, 2, 3];
-
-    const optionsHTML = options.map(n =>
-        `<option value="${n}" ${n === attributionWindowBefore ? 'selected' : ''}>${n} hour${n > 1 ? 's' : ''}</option>`
-    ).join('');
-
-    container.innerHTML = `
-        <div class="lift-window-controls">
-            <span class="lift-window-label">Comparison window</span>
-            <select id="liftWindowSize" class="lift-window-select" onchange="onLiftWindowChange()">
-                ${optionsHTML}
-            </select>
-            <span class="lift-window-hint">Applied equally before and after each airing</span>
-        </div>
-    `;
-}
-
-// ============================================================
-// LIFT WINDOW — Single dropdown drives both before and after
-// ============================================================
-function onLiftWindowChange() {
-    const el = document.getElementById('liftWindowSize');
-    if (!el) return;
-
-    const val = parseInt(el.value);
-    attributionWindowBefore = val;
-    attributionWindowAfter  = val;
-
-    recalculateLift();
+    const split  = attributionReport.exact ? aired : Math.round(aired / 60) * 60;
+    const size   = attributionWindow * 60;
+    const before = sumAttributionTraffic(split - size, split);
+    const after  = sumAttributionTraffic(split, split + size);
+    const lift   = after - before;
+    return { before, after, lift, liftPct: before > 0 ? parseFloat(((lift / before) * 100).toFixed(1)) : null };
 }
 
 // ============================================================
 // REPORT RENDERER
 // ============================================================
 function renderAttributionData(data, station, date) {
-    const hourlySessions = data.hourlySessions || [];
-    const spotsRaw       = data.spots          || [];
+    const spots = (data.spots || []).slice()
+        .sort((a, b) => (airTimeToMinutes(a.airTime) || 0) - (airTimeToMinutes(b.airTime) || 0));
 
-    // Sort spots chronologically by air time
-    spotsRaw.sort((a, b) => {
-        const toMinutes = (timeStr) => {
-            if (!timeStr) return 0;
-            const match = timeStr.match(/(\d+):(\d+)\s*(AM|PM)/i);
-            if (!match) return 0;
-            let hours    = parseInt(match[1]);
-            const mins   = parseInt(match[2]);
-            const period = match[3].toUpperCase();
-            if (period === 'AM' && hours === 12) hours = 0;
-            if (period === 'PM' && hours !== 12) hours += 12;
-            return hours * 60 + mins;
-        };
-        return toMinutes(a.airTime) - toMinutes(b.airTime);
-    });
+    const traffic = data.traffic;
+    attributionReport = {
+        station, date, spots,
+        hasDetail: !!traffic,
+        exact:     !!(traffic && traffic.exact),
+        // Without the newer n8n data there are only total sessions per hour
+        rows:      traffic ? traffic.rows : (data.hourlySessions || []).map(h => [h.hour * 60, 0, h.sessions, 0, 0])
+    };
+    if (!traffic) attributionMetric = 'sessions';
 
-    // Cache for client-side lift recalculation
-    attributionLastHourlySessions = hourlySessions;
-    attributionLastSpots          = spotsRaw;
-    attributionLastStation        = station;
-    attributionLastDate           = date;
+    document.getElementById('attributionChartContainer').style.display = 'block';
+    renderLiftWindowControls();
+    renderAttributionReport();
+}
 
-    const displayDate = new Date(date + 'T00:00:00').toLocaleDateString('en-US', {
+// Redraws everything from the loaded report. Used after each setting change.
+function renderAttributionReport() {
+    if (!attributionReport) return;
+    renderAttributionViewControls();
+    renderAttributionChart();
+    renderLiftTable();
+}
+
+// ============================================================
+// METRIC AND TRAFFIC BUTTONS
+// ============================================================
+function renderAttributionViewControls() {
+    const container = document.getElementById('attributionViewControls');
+    if (!container || !attributionReport.hasDetail) return;
+
+    const button = (setting, value, label, on) =>
+        `<button type="button" class="rk-chart-views__btn${on ? ' rk-chart-views__btn--active' : ''}" aria-pressed="${on}" data-${setting}="${value}">${label}</button>`;
+
+    container.innerHTML = `
+        <div class="rk-chart-controls">
+            <div class="rk-chart-controls__group" role="group" aria-label="Measure">
+                <span class="rk-chart-controls__label">Measure</span>
+                <div class="rk-chart-views">
+                    ${Object.keys(ATTRIBUTION_METRICS).map(m => button('metric', m, ATTRIBUTION_METRICS[m].label, m === attributionMetric)).join('')}
+                </div>
+            </div>
+            <div class="rk-chart-controls__group" role="group" aria-label="Traffic">
+                <span class="rk-chart-controls__label">Traffic</span>
+                <div class="rk-chart-views">
+                    ${button('traffic', 'unpaid', 'Exclude paid ad clicks', attributionExcludePaid)}
+                    ${button('traffic', 'all', 'All traffic', !attributionExcludePaid)}
+                </div>
+            </div>
+        </div>
+        <p class="attribution-metric-about"><strong>${ATTRIBUTION_METRICS[attributionMetric].label}:</strong> ${ATTRIBUTION_METRICS[attributionMetric].about}</p>`;
+
+    container.onclick = e => {
+        const btn = e.target.closest('button');
+        if (!btn) return;
+        if (btn.dataset.metric)  attributionMetric      = btn.dataset.metric;
+        if (btn.dataset.traffic) attributionExcludePaid = btn.dataset.traffic === 'unpaid';
+        const same = btn.dataset.metric ? `[data-metric="${btn.dataset.metric}"]` : `[data-traffic="${btn.dataset.traffic}"]`;
+        renderAttributionReport();
+        container.querySelector(same).focus(); // the buttons were redrawn
+    };
+}
+
+function formatAttributionDate(date) {
+    return new Date(date + 'T00:00:00').toLocaleDateString('en-US', {
         weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
     });
+}
+
+// ============================================================
+// CHART — selected metric by hour, with a line for each airing
+// ============================================================
+function renderAttributionChart() {
+    const { spots, station, date } = attributionReport;
+    const metric = ATTRIBUTION_METRICS[attributionMetric];
 
     document.getElementById('attributionChartLabel').textContent =
-        `Website sessions by hour — ${station}, ${displayDate}`;
-    document.getElementById('attributionChartContainer').style.display = 'block';
+        `${metric.label} by hour — ${station}, ${formatAttributionDate(date)}`;
+    document.getElementById('attributionLegendLabel').textContent = metric.label;
 
-    const hours    = hourlySessions.map(h => {
-        const hr = h.hour;
-        if (hr === 0)  return '12am';
-        if (hr < 12)   return hr + 'am';
-        if (hr === 12) return '12pm';
-        return (hr - 12) + 'pm';
-    });
-    const sessions = hourlySessions.map(h => h.sessions);
+    const hours  = Array.from({ length: 24 }, (_, h) => `${h % 12 || 12}${h < 12 ? 'am' : 'pm'}`);
+    const values = hours.map((_, h) => sumAttributionTraffic(h * 60, (h + 1) * 60));
+    const spotHour = spot => Math.floor((airTimeToMinutes(spot.airTime) || 0) / 60);
 
-    const annotations = spotsRaw.map(spot => ({
-        x:               hours[spot.hour] || '',
-        borderColor:     '#e34948',
-        borderWidth:     1.5,
-        strokeDashArray: 4,
-        label:           { show: false }
-    }));
+    if (window.attributionChartInstance) window.attributionChartInstance.destroy();
 
-    if (window.attributionChartInstance) {
-        window.attributionChartInstance.destroy();
-    }
-
-    window.attributionChartInstance = new ApexCharts(
-        document.getElementById('attributionChart'),
-        {
-            chart:   { type: 'area', height: 220, toolbar: { show: false }, zoom: { enabled: false } },
-            series:  [{ name: 'Sessions', data: sessions }],
-            xaxis:   { categories: hours, labels: { style: { fontSize: '11px' } } },
-            yaxis:   { labels: { style: { fontSize: '11px' } } },
-            stroke:  { curve: 'smooth', width: 2 },
-            colors:  ['#2a78d6'],
-            fill:    { type: 'gradient', gradient: { shadeIntensity: 1, opacityFrom: 0.3, opacityTo: 0.02, stops: [0, 100] } },
-            markers: { size: 3 },
-            annotations: { xaxis: annotations },
-            grid:    { borderColor: '#f0f0f0' },
-            tooltip: {
-                custom: function({ series, seriesIndex, dataPointIndex, w }) {
-                    const sessions     = series[seriesIndex][dataPointIndex];
-                    const hoveredHour  = dataPointIndex;
-                    const airedSpots   = spotsRaw.filter(spot => spot.hour === hoveredHour);
-
-                    let airTimeLines = '';
-                    if (airedSpots.length > 0) {
-                        airTimeLines = airedSpots.map(spot =>
-                            `<div style="color:#e34948;font-size:0.85rem;margin-top:4px;">
-                                Air Time: ${spot.airTime}
-                            </div>`
-                        ).join('');
-                    }
-
-                    return `<div style="padding:8px 12px;font-size:0.9rem;">
-                        <div style="font-weight:600;margin-bottom:4px;padding-bottom:4px;border-bottom:1px solid #e0e0e0;">${w.globals.categoryLabels[dataPointIndex]}</div>
-                        <div><strong>Sessions:</strong> ${sessions}</div>
-                        ${airTimeLines}
-                    </div>`;
-                }
+    window.attributionChartInstance = new ApexCharts(document.getElementById('attributionChart'), {
+        chart:   { type: 'area', height: 220, toolbar: { show: false }, zoom: { enabled: false } },
+        series:  [{ name: metric.label, data: values }],
+        xaxis:   { categories: hours, labels: { style: { fontSize: '11px' } } },
+        yaxis:   { min: 0, forceNiceScale: true, labels: { style: { fontSize: '11px' }, formatter: v => Math.round(v) } },
+        dataLabels: { enabled: false },
+        stroke:  { curve: 'smooth', width: 2 },
+        colors:  ['#2a78d6'],
+        fill:    { type: 'gradient', gradient: { shadeIntensity: 1, opacityFrom: 0.3, opacityTo: 0.02, stops: [0, 100] } },
+        markers: { size: 3 },
+        annotations: {
+            xaxis: spots.map(spot => ({
+                x: hours[spotHour(spot)], borderColor: '#e34948', borderWidth: 1.5, strokeDashArray: 4, label: { show: false }
+            }))
+        },
+        grid:    { borderColor: '#f0f0f0' },
+        tooltip: {
+            custom: ({ dataPointIndex }) => {
+                const airTimes = spots.filter(spot => spotHour(spot) === dataPointIndex)
+                    .map(spot => `<div style="color:#e34948;font-size:0.85rem;margin-top:4px;">Air Time: ${spot.airTime}</div>`).join('');
+                return `<div style="padding:8px 12px;font-size:0.9rem;">
+                    <div style="font-weight:600;margin-bottom:4px;padding-bottom:4px;border-bottom:1px solid #e0e0e0;">${hours[dataPointIndex]}</div>
+                    <div><strong>${metric.label}:</strong> ${values[dataPointIndex]}</div>
+                    ${airTimes}
+                </div>`;
             }
         }
-    );
+    });
     window.attributionChartInstance.render();
+}
 
-    // Render lift window controls (preserves current selections across date changes)
-    renderLiftWindowControls();
+// ============================================================
+// LIFT WINDOW — one dropdown sets both sides, so comparisons
+// are always like for like
+// ============================================================
+function renderLiftWindowControls() {
+    const container = document.getElementById('attributionWindowControls');
+    if (!container) return;
 
-    // Calculate lift using current window settings and render the table
-    const spots = spotsRaw.map(spot => {
-        const spotHour = airTimeToHour(spot.airTime);
+    container.innerHTML = `
+        <div class="lift-window-controls">
+            <span class="lift-window-label">Comparison window</span>
+            <select id="liftWindowSize" class="lift-window-select" onchange="onLiftWindowChange()">
+                ${[1, 2, 3].map(n => `<option value="${n}" ${n === attributionWindow ? 'selected' : ''}>${n} hour${n > 1 ? 's' : ''}</option>`).join('')}
+            </select>
+            <span class="lift-window-hint">${attributionReport.exact
+                ? 'Measured from the minute each ad aired'
+                : 'Air times are rounded to the nearest hour, because Google Analytics only has hourly detail for this date'}</span>
+        </div>`;
+}
 
-        let sessionsBefore = null;
-        let sessionsAfter  = null;
-        let lift           = null;
-        let liftPct        = null;
-
-        if (spotHour !== null) {
-            sessionsBefore = sumSessionsForHours(hourlySessions, spotHour - attributionWindowBefore, spotHour - 1);
-            sessionsAfter  = sumSessionsForHours(hourlySessions, spotHour + 1, spotHour + attributionWindowAfter);
-
-            if (sessionsBefore !== null && sessionsAfter !== null) {
-                lift    = sessionsAfter - sessionsBefore;
-                liftPct = sessionsBefore > 0
-                    ? parseFloat(((lift / sessionsBefore) * 100).toFixed(1))
-                    : null;
-            }
-        }
-
-        return { ...spot, sessionsBefore, sessionsAfter, lift, liftPct };
-    });
-
-    renderLiftTable(spots, station, date, attributionWindowBefore, attributionWindowAfter);
+function onLiftWindowChange() {
+    const el = document.getElementById('liftWindowSize');
+    if (!el) return;
+    attributionWindow = parseInt(el.value, 10);
+    renderLiftTable();
 }
 
 // ============================================================
 // LIFT TABLE RENDERER
-// Separated from renderAttributionData so recalculateLift()
-// can call it independently without rebuilding the chart.
 // ============================================================
-function renderLiftTable(spots, station, date, windowBefore, windowAfter) {
-    const displayDate = new Date(date + 'T00:00:00').toLocaleDateString('en-US', {
-        weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
-    });
+function renderLiftTable() {
+    if (!attributionReport) return;
+    const { spots, station, date } = attributionReport;
+    const words = ATTRIBUTION_METRICS[attributionMetric].words;
 
     document.getElementById('attributionTableTitle').textContent =
-        `Spot-by-spot lift — ${station}, ${displayDate}`;
+        `Spot-by-spot lift — ${station}, ${formatAttributionDate(date)}`;
     document.getElementById('attributionTableCard').style.display = 'block';
 
-    // Update column headers to reflect active window
     const beforeHeader = document.getElementById('attributionColBefore');
     const afterHeader  = document.getElementById('attributionColAfter');
-    if (beforeHeader) beforeHeader.textContent = `Before (${windowBefore}hr)`;
-    if (afterHeader)  afterHeader.textContent  = `After (${windowAfter}hr)`;
+    if (beforeHeader) beforeHeader.textContent = `Before (${attributionWindow}hr)`;
+    if (afterHeader)  afterHeader.textContent  = `After (${attributionWindow}hr)`;
 
-    const tbody   = document.getElementById('attributionTableBody');
-    const noSpots = document.getElementById('attributionNoSpots');
+    const tbody = document.getElementById('attributionTableBody');
     tbody.innerHTML = '';
-
-    if (spots.length === 0) {
-        noSpots.style.display = 'block';
-        return;
-    }
-
-    noSpots.style.display = 'none';
+    document.getElementById('attributionNoSpots').style.display = spots.length ? 'none' : 'block';
 
     spots.forEach(spot => {
-        const lift    = spot.lift;
-        const liftPct = spot.liftPct;
+        const { before, after, lift, liftPct } = getSpotLift(spot);
+
         let liftClass = 'lift-neutral';
         let liftText  = 'N/A';
-
         if (lift !== null) {
-            if (lift > 0) {
-                liftClass = 'lift-positive';
-                liftText  = liftPct !== null
-                    ? `+${lift} sessions (+${liftPct}%)`
-                    : `+${lift} sessions`;
-            } else if (lift < 0) {
-                liftClass = 'lift-negative';
-                liftText  = liftPct !== null
-                    ? `${lift} sessions (${liftPct}%)`
-                    : `${lift} sessions`;
-            } else {
-                liftText = '0 sessions (0%)';
-            }
+            const sign = lift > 0 ? '+' : '';
+            if (lift > 0) liftClass = 'lift-positive';
+            if (lift < 0) liftClass = 'lift-negative';
+            liftText = `${sign}${lift} ${Math.abs(lift) === 1 ? words[0] : words[1]}`
+                + (liftPct !== null ? ` (${sign}${liftPct}%)` : '');
         }
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
             <td>${spot.airTime || '—'}</td>
             <td>${spot.station || station}</td>
-            <td>${spot.sessionsBefore !== null ? spot.sessionsBefore : '—'}</td>
-            <td>${spot.sessionsAfter  !== null ? spot.sessionsAfter  : '—'}</td>
+            <td>${before !== null ? before : '—'}</td>
+            <td>${after  !== null ? after  : '—'}</td>
             <td class="${liftClass}">${liftText}</td>
         `;
         tbody.appendChild(tr);
