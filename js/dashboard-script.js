@@ -91,7 +91,15 @@ function updateSyracuseOverview() {
     console.log(`✅ Syracuse Overview: ${totalStations} stations, ${totalOrders.size} orders, ${totalAds} ads`);
 }
 
-window.currentSlide = 'welcome';
+// The dashboard opens on the Home page. If that row is ever missing, open the overview chart instead.
+window.currentSlide = document.querySelector('.intro-row') ? 'intro' : 'welcome';
+if (window.currentSlide === 'welcome') {
+    const overviewRow = document.querySelector('.welcome-row');
+    if (overviewRow) {
+        overviewRow.style.display = 'block';
+        overviewRow.style.opacity = 1;
+    }
+}
 window.isAnimating = false;
 
 function navigateToSlide(target) {
@@ -101,6 +109,7 @@ function navigateToSlide(target) {
     isAnimating = true;
 
     const rows = {
+    intro: document.querySelector('.intro-row'),
     performance: document.querySelector('.welcome-row'),
     welcome: document.querySelector('.welcome-row'),
     campaigns: document.querySelector('.campaigns-row'),
@@ -121,7 +130,7 @@ function navigateToSlide(target) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
     // Determine animation direction
-    const isGoingBack = target === 'welcome' || target === 'performance' || target === 'campaigns';
+    const isGoingBack = target === 'intro' || target === 'welcome' || target === 'performance' || target === 'campaigns';
     const exitX = isGoingBack ? -50 : 50;
     const enterX = isGoingBack ? 50 : -50;
 
@@ -148,6 +157,8 @@ function navigateToSlide(target) {
     tl.call(() => {
         targetRow.style.display = 'block';
         gsap.set(targetRow, { opacity: 0, x: enterX });
+        // The overview chart can only be drawn while its page is showing
+        if (targetRow === rows.welcome && typeof showOverviewChart === 'function') showOverviewChart();
     });
 
     // Fade in and slide target row
@@ -198,10 +209,10 @@ if (target === 'welcome' || target === 'performance') {
 }
 }
 
-// Keyboard navigation - ESC to return to welcome screen
+// Keyboard navigation - ESC to return to the Home page
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && currentSlide !== 'welcome' && !isAnimating) {
-        navigateToSlide('welcome');
+    if (e.key === 'Escape' && currentSlide !== 'intro' && !isAnimating) {
+        navigateToSlide('intro');
     }
 });
 
