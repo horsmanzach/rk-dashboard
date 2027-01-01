@@ -85,6 +85,7 @@ let overviewBuckets = { daily: [], weekly: [], monthly: [] };
 let overviewMissing = [];                                // sources that did not load
 
 const overviewVisible = {};                              // { seriesKey: true / false }
+let overviewReady     = null; // set when new data is waiting to be drawn
 const overviewState   = { view: 'daily', measure: 'spend', level: CHART_VIEWS.daily.defaultLevel, end: 0 };
 
 // ============================================================
@@ -198,13 +199,31 @@ async function fetchWelcomeChartData() {
             welcomeChart.destroy();
             welcomeChart = null;
         }
-        document.querySelector('#welcomeUnifiedChart').innerHTML = '';
+        // The data is ready for the other tools. Draw now if this page is showing, otherwise when it's opened.
+        overviewReady = { cacheStatus };
+        await showOverviewChart();
+    } catch (error) {
+        console.error('❌ Error building the overview chart:', error);
+        welcomeChart = null;
+        showChartError();
+    }
+}
 
+// Draws the chart if there is new data and its page is showing. A hidden chart has no width to measure.
+// Also called by navigateToSlide() in dashboard-script.js when the page is opened.
+async function showOverviewChart() {
+    const container = document.querySelector('#welcomeUnifiedChart');
+    if (!overviewReady || !container || !container.offsetParent) return;
+
+    const { cacheStatus } = overviewReady;
+    overviewReady = null;
+    try {
+        container.innerHTML = '';
         renderCampaignTogglePanel();
         await renderOverview();
         renderCacheStatus(cacheStatus);
     } catch (error) {
-        console.error('❌ Error building the overview chart:', error);
+        console.error('❌ Error drawing the overview chart:', error);
         welcomeChart = null;
         showChartError();
     }
@@ -597,7 +616,7 @@ function buildOverviewOptions() {
             size: visible.map(s => (s.type === 'line' && isTotal(s) ? markerSize : 0)),
             strokeWidth: 1,
             showNullDataPoints: false,
-            hover: { size: 6 }
+            hover: { size: 9 } // dots grow on the date being hovered
         },
         xaxis: {
             type: 'category',
