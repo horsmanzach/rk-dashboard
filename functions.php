@@ -64,7 +64,7 @@ function enqueue_ad_dashboard_assets() {
         'ad-dashboard-script',
         get_stylesheet_directory_uri() . '/js/dashboard-script.js',
         array('gsap'),
-        '1.3.1',
+        '1.4.0',
         true
     );
 
@@ -103,7 +103,7 @@ function enqueue_dashboard_chart_script() {
         'dashboard-chart',
         get_stylesheet_directory_uri() . '/js/dashboard-charts.js',
         array( 'apexcharts', 'ad-dashboard-script' ),
-        '1.7.1',
+        '1.8.0',
         true
     );
 
@@ -126,7 +126,7 @@ function enqueue_attribution_panel_script() {
         'attribution-panel',
         get_stylesheet_directory_uri() . '/js/attribution-panel.js',
         array( 'jquery', 'apexcharts', 'ad-dashboard-script' ),
-        '1.2.4',
+        '1.3.1',
         true
     );
 }
@@ -144,7 +144,7 @@ function enqueue_navbar_script() {
         'rk-navbar',
         get_stylesheet_directory_uri() . '/js/navbar.js',
         array( 'gsap', 'ad-dashboard-script' ),
-        '1.0.3',
+        '1.1.0',
         true
     );
 }
