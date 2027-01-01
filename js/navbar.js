@@ -23,6 +23,7 @@
     // Maps sidebar link IDs to the navigateToSlide() target keys
     // that are also used in dashboard-script.js rows map
     const NAV_LINK_MAP = {
+        'navlink-home'         : 'intro',
         'navlink-performance'  : 'performance',
         'navlink-campaigns'    : 'campaigns',
         'navlink-attribution'  : 'attribution',
@@ -33,6 +34,7 @@
     // Sub-slides (google, facebook, tvradio, etc.) highlight
     // 'campaigns' since they live under Campaign Analytics.
     const SLIDE_TO_NAVLINK = {
+        intro        : 'navlink-home',
         performance  : 'navlink-performance',
         welcome      : 'navlink-performance',   // fallback alias
         campaigns    : 'navlink-campaigns',
@@ -64,6 +66,9 @@
     }
 
     window.navigateToSlide = function (target) {
+        // Ignore clicks while a page is still changing, so the sidebar can't highlight the wrong page
+        if (window.isAnimating) return;
+
         // Map 'performance' alias to 'welcome' for the rows map
         const resolvedTarget = (target === 'performance') ? 'welcome' : target;
 
@@ -122,6 +127,7 @@
         window.isAnimating = true;
 
         const rowSelectors = {
+            intro        : '.intro-row',
             welcome      : '.welcome-row',
             campaigns    : '.campaigns-row',
             google       : '.google-row',
@@ -133,7 +139,7 @@
             attribution  : '.attribution-row'
         };
 
-        const currentKey = window.currentSlide || 'welcome';
+        const currentKey = window.currentSlide || 'intro';
         const currentRow = document.querySelector(rowSelectors[currentKey]);
         const targetRow  = document.querySelector('.campaigns-row');
 
@@ -192,7 +198,7 @@
     // ============================================================
 
     function setSidebarActive(slideTarget) {
-        const activeLinkId = SLIDE_TO_NAVLINK[slideTarget] || 'navlink-performance';
+        const activeLinkId = SLIDE_TO_NAVLINK[slideTarget] || 'navlink-home';
 
         document.querySelectorAll('.sidebar-nav-link').forEach(link => {
             link.classList.remove(ACTIVE_CLASS);
@@ -308,19 +314,19 @@
 
 
     // ============================================================
-    // ESC KEY — update to navigate to performance instead of welcome
+    // ESC KEY — go back to the Home page
     // ============================================================
 
     function patchEscKey() {
         // Remove any existing ESC listeners by re-registering our own.
-        // dashboard-script.js registers: if ESC and currentSlide !== 'welcome'
+        // dashboard-script.js registers its own ESC listener.
         // We override by listening first (capture phase) and redirecting.
         document.addEventListener('keydown', function (e) {
             if (e.key === 'Escape' && !window.isAnimating) {
                 const slide = window.currentSlide;
-                if (slide && slide !== 'welcome' && slide !== 'performance') {
+                if (slide && slide !== 'intro') {
                     e.stopImmediatePropagation();
-                    window.navigateToSlide('performance');
+                    window.navigateToSlide('intro');
                 }
             }
         }, true); // capture phase — fires before dashboard-script.js listener
@@ -339,8 +345,8 @@
         injectUsername();
         patchEscKey();
 
-        // Set initial active state — performance is the default view
-        setSidebarActive('performance');
+        // Highlight the page the dashboard opened on (set in dashboard-script.js)
+        setSidebarActive(window.currentSlide);
 
         console.log('✅ navbar.js: initialised');
     }
